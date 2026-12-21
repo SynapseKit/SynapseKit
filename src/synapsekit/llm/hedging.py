@@ -19,6 +19,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+import time
 from collections.abc import AsyncGenerator, Callable
 from dataclasses import dataclass
 from typing import Any, TypeVar
@@ -137,63 +138,139 @@ class HedgedLLM(BaseLLM):
         """Return the winner of the last request ('primary' or 'secondary')."""
         return self._last_winner
 
+    def _publish_hedge_event(
+        self,
+        *,
+        mode: str,
+        start_ts: float,
+        hedge_dispatch_ts: float | None,
+        hedged: bool,
+        trigger_reason: str | None,
+        winner: str | None,
+        status: str,
+    ) -> None:
+        """Publish hedge decision telemetry to SynapseKit Live (no prompt/text payload)."""
+        from ..live import _maybe_autostart
+        from ..live.bus import bus
+
+        _maybe_autostart()
+        if not bus.enabled:
+            return
+        now = time.perf_counter()
+        attrs: dict[str, Any] = {
+            "mode": mode,
+            "hedged": hedged,
+            "trigger_reason": trigger_reason,
+            "winner": winner,
+            "primary_model": self.primary.config.model,
+            "secondary_model": self.secondary.config.model,
+            "hedge_delay_ms": round(self.hedge_delay * 1000, 3),
+            "latency_delta_ms": (
+                round((now - hedge_dispatch_ts) * 1000, 3)
+                if hedge_dispatch_ts is not None
+                else None
+            ),
+            "total_requests": self.stats.total_requests,
+            "hedged_requests": self.stats.hedged_requests,
+            "primary_won": self.stats.primary_won,
+            "hedge_won": self.stats.hedge_won,
+            "hedge_rate": round(self.stats.hedge_rate, 4),
+            "hedge_win_rate": round(self.stats.hedge_win_rate, 4),
+        }
+        bus.publish(
+            {
+                "kind": "hedge.decision",
+                "name": "hedge.decision",
+                "status": status,
+                "duration_ms": round((now - start_ts) * 1000, 3),
+                "attributes": {k: v for k, v in attrs.items() if v is not None},
+            }
+        )
+
     async def _execute_hedged(self, run_fn: Callable[[BaseLLM], Any]) -> Any:
         self.stats.total_requests += 1
-
-        primary_task = asyncio.create_task(run_fn(self.primary))
-        primary_failed = False
-        primary_exc: Exception | None = None
+        start_ts = time.perf_counter()
+        hedge_dispatch_ts: float | None = None
+        hedged = False
+        trigger_reason: str | None = None
+        winner: str | None = None
+        status = "error"
 
         try:
-            res = await asyncio.wait_for(asyncio.shield(primary_task), timeout=self.hedge_delay)
-            self.stats.primary_won += 1
-            self._last_winner = "primary"
-            return res
-        except TimeoutError:
-            # Primary exceeded hedge_delay SLA
-            pass
-        except Exception as exc:
-            primary_failed = True
-            primary_exc = exc
+            primary_task = asyncio.create_task(run_fn(self.primary))
+            primary_failed = False
+            primary_exc: Exception | None = None
 
-        # Dispatch hedged backup request
-        self.stats.hedged_requests += 1
-        secondary_task = asyncio.create_task(run_fn(self.secondary))
-
-        if primary_failed:
             try:
-                res = await secondary_task
-                self.stats.hedge_won += 1
-                self._last_winner = "secondary"
+                res = await asyncio.wait_for(asyncio.shield(primary_task), timeout=self.hedge_delay)
+                self.stats.primary_won += 1
+                self._last_winner = "primary"
+                winner = "primary"
+                status = "ok"
                 return res
-            except Exception as sec_exc:
-                raise sec_exc from primary_exc
+            except TimeoutError:
+                # Primary exceeded hedge_delay SLA
+                trigger_reason = "timeout"
+            except Exception as exc:
+                primary_failed = True
+                primary_exc = exc
+                trigger_reason = "primary_error"
 
-        pending = {primary_task, secondary_task}
-        last_exc: Exception | None = None
+            # Dispatch hedged backup request
+            hedged = True
+            hedge_dispatch_ts = time.perf_counter()
+            self.stats.hedged_requests += 1
+            secondary_task = asyncio.create_task(run_fn(self.secondary))
 
-        while pending:
-            done, pending = await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
-            for task in done:
+            if primary_failed:
                 try:
-                    res = task.result()
-                    for p in pending:
-                        p.cancel()
-                        with contextlib.suppress(asyncio.CancelledError, Exception):
-                            await p
-                    if task is primary_task:
-                        self.stats.primary_won += 1
-                        self._last_winner = "primary"
-                    else:
-                        self.stats.hedge_won += 1
-                        self._last_winner = "secondary"
+                    res = await secondary_task
+                    self.stats.hedge_won += 1
+                    self._last_winner = "secondary"
+                    winner = "secondary"
+                    status = "ok"
                     return res
-                except Exception as exc:
-                    last_exc = exc
+                except Exception as sec_exc:
+                    raise sec_exc from primary_exc
 
-        if last_exc is not None:
-            raise last_exc
-        raise RuntimeError("All hedged LLM tasks failed")
+            pending = {primary_task, secondary_task}
+            last_exc: Exception | None = None
+
+            while pending:
+                done, pending = await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
+                for task in done:
+                    try:
+                        res = task.result()
+                        for p in pending:
+                            p.cancel()
+                            with contextlib.suppress(asyncio.CancelledError, Exception):
+                                await p
+                        if task is primary_task:
+                            self.stats.primary_won += 1
+                            self._last_winner = "primary"
+                            winner = "primary"
+                        else:
+                            self.stats.hedge_won += 1
+                            self._last_winner = "secondary"
+                            winner = "secondary"
+                        status = "ok"
+                        return res
+                    except Exception as exc:
+                        last_exc = exc
+
+            if last_exc is not None:
+                raise last_exc
+            raise RuntimeError("All hedged LLM tasks failed")
+        finally:
+            self._publish_hedge_event(
+                mode="generate",
+                start_ts=start_ts,
+                hedge_dispatch_ts=hedge_dispatch_ts,
+                hedged=hedged,
+                trigger_reason=trigger_reason,
+                winner=winner,
+                status=status,
+            )
 
     async def generate(self, prompt: str, **kw: Any) -> str:
         """Generate response with tail-latency hedging."""
@@ -249,6 +326,12 @@ class HedgedLLM(BaseLLM):
         stream_factory: Callable[[BaseLLM], AsyncGenerator[str]],
     ) -> AsyncGenerator[str]:
         self.stats.total_requests += 1
+        start_ts = time.perf_counter()
+        hedge_dispatch_ts: float | None = None
+        hedged = False
+        trigger_reason: str | None = None
+        winner: str | None = None
+        emit_queue_args: tuple[tuple[str, Any], asyncio.Queue[tuple[str, Any]], asyncio.Task[None]]
 
         primary_gen = stream_factory(self.primary)
         primary_q: asyncio.Queue[tuple[str, Any]] = asyncio.Queue()
@@ -272,16 +355,30 @@ class HedgedLLM(BaseLLM):
                 # Primary responded within the SLA: it wins outright, no hedge.
                 self.stats.primary_won += 1
                 self._last_winner = "primary"
+                self._publish_hedge_event(
+                    mode="stream",
+                    start_ts=start_ts,
+                    hedge_dispatch_ts=None,
+                    hedged=False,
+                    trigger_reason=None,
+                    winner="primary",
+                    status="ok",
+                )
                 async for item in self._emit_queue(msg, primary_q, primary_task):
                     yield item
                 return
             # Primary failed before the deadline: hedge immediately.
             primary_exc = msg[1]
             primary_dead = True
+            trigger_reason = "primary_error"
             await self._cancel_task(primary_task)
-        # else: deadline hit; `get_primary` stays pending for the race.
+        else:
+            # deadline hit; `get_primary` stays pending for the race.
+            trigger_reason = "timeout"
 
         # Dispatch the hedged backup request.
+        hedged = True
+        hedge_dispatch_ts = time.perf_counter()
         self.stats.hedged_requests += 1
         secondary_gen = stream_factory(self.secondary)
         secondary_q: asyncio.Queue[tuple[str, Any]] = asyncio.Queue()
@@ -293,9 +390,27 @@ class HedgedLLM(BaseLLM):
             sec_first = await secondary_q.get()
             if sec_first[0] == "error":
                 await self._cancel_task(secondary_task)
+                self._publish_hedge_event(
+                    mode="stream",
+                    start_ts=start_ts,
+                    hedge_dispatch_ts=hedge_dispatch_ts,
+                    hedged=True,
+                    trigger_reason=trigger_reason,
+                    winner=None,
+                    status="error",
+                )
                 raise sec_first[1] from primary_exc
             self.stats.hedge_won += 1
             self._last_winner = "secondary"
+            self._publish_hedge_event(
+                mode="stream",
+                start_ts=start_ts,
+                hedge_dispatch_ts=hedge_dispatch_ts,
+                hedged=True,
+                trigger_reason=trigger_reason,
+                winner="secondary",
+                status="ok",
+            )
             async for item in self._emit_queue(sec_first, secondary_q, secondary_task):
                 yield item
             return
@@ -307,7 +422,6 @@ class HedgedLLM(BaseLLM):
             "primary": get_primary,
             "secondary": asyncio.ensure_future(secondary_q.get()),
         }
-        winner: str | None = None
         winner_msg: tuple[str, Any] | None = None
         last_exc: Exception | None = None
 
@@ -327,6 +441,15 @@ class HedgedLLM(BaseLLM):
                     break
 
         if winner is None or winner_msg is None:
+            self._publish_hedge_event(
+                mode="stream",
+                start_ts=start_ts,
+                hedge_dispatch_ts=hedge_dispatch_ts,
+                hedged=hedged,
+                trigger_reason=trigger_reason,
+                winner=None,
+                status="error",
+            )
             if last_exc is not None:
                 raise last_exc
             raise RuntimeError("All hedged streaming attempts failed")
@@ -342,8 +465,18 @@ class HedgedLLM(BaseLLM):
         else:
             self.stats.hedge_won += 1
         self._last_winner = winner
+        self._publish_hedge_event(
+            mode="stream",
+            start_ts=start_ts,
+            hedge_dispatch_ts=hedge_dispatch_ts,
+            hedged=hedged,
+            trigger_reason=trigger_reason,
+            winner=winner,
+            status="ok",
+        )
 
-        async for item in self._emit_queue(winner_msg, queues[winner], drain_tasks[winner]):
+        emit_queue_args = (winner_msg, queues[winner], drain_tasks[winner])
+        async for item in self._emit_queue(*emit_queue_args):
             yield item
 
     async def stream(self, prompt: str, **kw: Any) -> AsyncGenerator[str]:
